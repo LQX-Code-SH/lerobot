@@ -199,7 +199,9 @@ _BRIDGE_ENV_PARAMS = {
 
 def _params_to_cli_args(params: dict[str, Any]) -> list[str]:
     """把 load 指令的 params dict 映射成 ``lerobot-rollout`` 同款 CLI 参数列表。"""
-    args: list[str] = ["--strategy.type=base", "--robot.type=walker"]
+    # 机型可参数化：C1 客户端传 robot_type=walker_c1；缺省 walker 保持向后兼容。
+    robot_type = params.get("robot_type") or os.environ.get("ROBOT_TYPE", "walker")
+    args: list[str] = ["--strategy.type=base", f"--robot.type={robot_type}"]
     if params.get("robot_model"):
         args.append(f"--robot.joint_config={params['robot_model']}")
     if params.get("robot_config"):
