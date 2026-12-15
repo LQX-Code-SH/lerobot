@@ -100,6 +100,16 @@ Remove camera feature:
         --operation.type remove_feature \
         --operation.feature_names "['observation.image']"
 
+Slice dimensions (keep a subset of observation.state / action; non-destructive, stats recomputed):
+    lerobot-edit-dataset \
+        --repo_id tienkung_dex_sim_pick_apple \
+        --root /thinker_il/dataset/tienkung_dex_sim_pick_apple \
+        --new_repo_id tienkung_dex_sim_pick_apple_7d \
+        --new_root /thinker_il/dataset \
+        --operation.type slice_features \
+        --operation.names "['shoulder_pitch_r_joint', 'shoulder_roll_r_joint', 'shoulder_yaw_r_joint', 'elbow_pitch_r_joint', 'elbow_yaw_r_joint', 'wrist_pitch_r_joint', 'wrist_roll_r_joint']"
+    # 或按索引：--operation.indices "[0, 1, 2, 3, 4, 5, 6]"
+
 Modify tasks - set a single task for all episodes (WARNING: modifies in-place):
     lerobot-edit-dataset \
         --repo_id lerobot/pusht \
@@ -227,6 +237,7 @@ from lerobot.datasets import (
     recompute_stats,
     reencode_dataset,
     remove_feature,
+    slice_features,
     split_dataset,
 )
 from lerobot.utils.constants import HF_LEROBOT_HOME
@@ -263,6 +274,16 @@ class MergeConfig(OperationConfig):
 @dataclass
 class RemoveFeatureConfig(OperationConfig):
     feature_names: list[str] | None = None
+
+
+@OperationConfig.register_subclass("slice_features")
+@dataclass
+class SliceFeaturesConfig(OperationConfig):
+    """Keep a subset of dimensions of 1-D vector features (e.g. observation.state / action)."""
+
+    features: list[str] = field(default_factory=lambda: ["observation.state", "action"])
+    indices: list[int] | None = None
+    names: list[str] | None = None
 
 
 @OperationConfig.register_subclass("modify_tasks")
@@ -502,6 +523,47 @@ def handle_remove_feature(cfg: EditDatasetConfig) -> None:
 
     logging.info(f"Dataset saved to {output_dir}")
     logging.info(f"Remaining features: {list(new_dataset.meta.features.keys())}")
+
+    if cfg.push_to_hub:
+        logging.info(f"Pushing to hub as {output_repo_id}")
+        LeRobotDataset(output_repo_id, root=output_dir).push_to_hub()
+
+
+def handle_slice_features(cfg: EditDatasetConfig) -> None:
+    if not isinstance(cfg.operation, SliceFeaturesConfig):
+        raise ValueError("Operation config must be SliceFeaturesConfig")
+    op = cfg.operation
+    if (op.indices is None) == (op.names is None):
+        raise ValueError("Specify exactly one of indices or names for slice_features operation")
+    if not op.features:
+        raise ValueError("features must be a non-empty list for slice_features operation")
+
+    spec = {"indices": op.indices} if op.indices is not None else {"names": op.names}
+
+    dataset = LeRobotDataset(cfg.repo_id, root=cfg.root)
+    output_repo_id, output_dir = get_output_path(
+        cfg.repo_id,
+        new_repo_id=cfg.new_repo_id,
+        root=cfg.root,
+        new_root=cfg.new_root,
+    )
+
+    # In case of in-place modification, make the dataset point to the backup directory
+    if output_dir == dataset.root:
+        dataset.root = dataset.root.with_name(dataset.root.name + "_old")
+
+    logging.info(f"Slicing features {op.features} from {cfg.repo_id} ({spec})")
+    new_dataset = slice_features(
+        dataset,
+        slices={name: dict(spec) for name in op.features},
+        output_dir=output_dir,
+        repo_id=output_repo_id,
+    )
+
+    logging.info(f"Dataset saved to {output_dir}")
+    for name in op.features:
+        info = new_dataset.meta.features[name]
+        logging.info(f"  {name}: shape={info['shape']} names={info.get('names')}")
 
     if cfg.push_to_hub:
         logging.info(f"Pushing to hub as {output_repo_id}")
@@ -788,6 +850,8 @@ def edit_dataset(cfg: EditDatasetConfig) -> None:
         handle_merge(cfg)
     elif operation_type == "remove_feature":
         handle_remove_feature(cfg)
+    elif operation_type == "slice_features":
+        handle_slice_features(cfg)
     elif operation_type == "modify_tasks":
         handle_modify_tasks(cfg)
     elif operation_type == "convert_image_to_video":

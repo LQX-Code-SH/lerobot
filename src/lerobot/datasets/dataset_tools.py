@@ -467,6 +467,171 @@ def remove_feature(
     )
 
 
+def _resolve_slice_spec(
+    feature_name: str,
+    feature_info: dict,
+    spec: dict,
+    video_keys: list[str],
+) -> tuple[list[int], list[str] | None]:
+    """Validate a slice spec and resolve it to kept indices (+ names if names exist)."""
+    if feature_name in video_keys or feature_info.get("dtype") in ("image", "video", "string"):
+        raise ValueError(f"Feature '{feature_name}' is not a numeric vector feature and cannot be sliced")
+    shape = feature_info.get("shape") or []
+    if len(shape) != 1:
+        raise ValueError(f"Feature '{feature_name}' must be 1-D to slice, got shape={shape}")
+
+    if not isinstance(spec, dict):
+        raise ValueError(f"Slice spec for '{feature_name}' must be a dict with 'indices' or 'names'")
+    allowed_keys = {"indices", "names"}
+    unknown = set(spec) - allowed_keys
+    if unknown:
+        raise ValueError(f"Unknown key(s) {sorted(unknown)} in slice spec for '{feature_name}'")
+    raw_indices, raw_names = spec.get("indices"), spec.get("names")
+    if (raw_indices is None) == (raw_names is None):
+        raise ValueError(f"Specify exactly one of 'indices' or 'names' for '{feature_name}'")
+
+    dim = int(shape[0])
+    names = feature_info.get("names")
+    if raw_names is not None:
+        if not names:
+            raise ValueError(f"Feature '{feature_name}' has no 'names' metadata; use 'indices' instead")
+        if not isinstance(raw_names, (list, tuple)) or not raw_names:
+            raise ValueError(f"'names' for '{feature_name}' must be a non-empty list")
+        missing = [n for n in raw_names if n not in names]
+        if missing:
+            raise ValueError(f"names {missing} not found in feature '{feature_name}' names={names}")
+        if len(set(raw_names)) != len(raw_names):
+            raise ValueError(f"Duplicate names in slice spec for '{feature_name}': {raw_names}")
+        indices = [list(names).index(n) for n in raw_names]
+    else:
+        if not isinstance(raw_indices, (list, tuple)) or not raw_indices:
+            raise ValueError(f"'indices' for '{feature_name}' must be a non-empty list of ints")
+        if not all(isinstance(i, int) and not isinstance(i, bool) for i in raw_indices):
+            raise ValueError(f"'indices' for '{feature_name}' must be ints, got {raw_indices}")
+        if len(set(raw_indices)) != len(raw_indices):
+            raise ValueError(f"Duplicate indices in slice spec for '{feature_name}': {raw_indices}")
+        bad = [i for i in raw_indices if i < 0 or i >= dim]
+        if bad:
+            raise ValueError(f"indices {bad} out of range for '{feature_name}' (dim={dim})")
+        indices = list(raw_indices)
+
+    if not indices:
+        raise ValueError(f"Slice of '{feature_name}' must keep at least one dimension")
+    kept_names = [names[i] for i in indices] if names else None
+    return indices, kept_names
+
+
+def slice_features(
+    dataset: LeRobotDataset,
+    slices: dict[str, dict],
+    output_dir: str | Path | None = None,
+    repo_id: str | None = None,
+) -> LeRobotDataset:
+    """Create a new dataset keeping a subset of dimensions of selected features (v3 → v3).
+
+    Non-destructive: the source dataset directory is never modified; the result is
+    written to *output_dir* with *repo_id*. Only 1-D numeric vector features
+    (e.g. ``observation.state`` / ``action``) can be sliced. Each feature gets its
+    own spec, given either as ``{"indices": [...]}`` or ``{"names": [...]}``
+    (order is preserved; no duplicates). ``shape`` and ``names`` in
+    ``meta/info.json`` are rewritten and statistics are recomputed, while stats of
+    untouched features (e.g. videos) are carried over.
+
+    Args:
+        dataset: Source ``LeRobotDataset``.
+        slices: Mapping feature name -> slice spec, e.g.
+            ``{"observation.state": {"names": ["shoulder_pitch_r_joint", ...]},
+            "action": {"indices": [0, 1, 2]}}``.
+        output_dir: Root directory for the new dataset (default: HF_LEROBOT_HOME/repo_id).
+        repo_id: Output dataset identifier (default: ``f"{dataset.repo_id}_sliced"``).
+
+    Returns:
+        The new ``LeRobotDataset`` with sliced features and recomputed stats.
+
+    Example:
+        new_dataset = slice_features(
+            dataset,
+            slices={"observation.state": {"names": ["a_joint", "b_joint"]},
+                    "action": {"names": ["a_joint", "b_joint"]}},
+            output_dir="./output",
+            repo_id="my_dataset_2d",
+        )
+    """
+    if not slices:
+        raise ValueError("slices must specify at least one feature")
+
+    unknown = [name for name in slices if name not in dataset.meta.features]
+    if unknown:
+        raise ValueError(
+            f"Feature(s) {unknown} not found in dataset; available: {sorted(dataset.meta.features)}"
+        )
+
+    new_features = dataset.meta.features.copy()
+    transform_features: dict[str, list[int]] = {}
+    for feature_name, spec in slices.items():
+        indices, kept_names = _resolve_slice_spec(
+            feature_name, dataset.meta.features[feature_name], spec, list(dataset.meta.video_keys)
+        )
+        feature_info = dict(dataset.meta.features[feature_name])
+        feature_info["shape"] = [len(indices)]
+        if "names" in feature_info:
+            feature_info["names"] = kept_names
+        new_features[feature_name] = feature_info
+        transform_features[feature_name] = indices
+
+    if repo_id is None:
+        repo_id = f"{dataset.repo_id}_sliced"
+    output_dir = Path(output_dir) if output_dir is not None else HF_LEROBOT_HOME / repo_id
+
+    video_keys = list(dataset.meta.video_keys)
+    new_meta = LeRobotDatasetMetadata.create(
+        repo_id=repo_id,
+        fps=dataset.meta.fps,
+        features=new_features,
+        robot_type=dataset.meta.robot_type,
+        root=output_dir,
+        use_videos=len(video_keys) > 0,
+    )
+
+    changed_shapes = {
+        name
+        for name in slices
+        if list(dataset.meta.features[name].get("shape") or []) != new_features[name]["shape"]
+    }
+    _copy_data_with_feature_changes(
+        dataset=dataset,
+        new_meta=new_meta,
+        transform_features=transform_features,
+        # 切片后旧 stats 的 shape 不再匹配，禁止拷贝，稍后重算
+        copy_stats=not changed_shapes,
+    )
+
+    if new_meta.video_keys:
+        _copy_videos(dataset, new_meta)
+
+    new_dataset = LeRobotDataset(
+        repo_id=repo_id,
+        root=output_dir,
+        image_transforms=dataset.image_transforms,
+        delta_timestamps=dataset.delta_timestamps,
+        tolerance_s=dataset.tolerance_s,
+    )
+
+    if changed_shapes:
+        logging.info("Recomputing dataset statistics after slicing %s ...", sorted(changed_shapes))
+        new_dataset = recompute_stats(new_dataset)
+        # recompute_stats 只重算数值特征；把未受影响的 stats（视频 / 索引列）从源补回
+        if dataset.meta.stats:
+            restored = dict(new_dataset.meta.stats or {})
+            missing = {k: v for k, v in dataset.meta.stats.items() if k not in restored}
+            if missing:
+                restored.update(missing)
+                write_stats(restored, new_dataset.root)
+                new_dataset.meta.stats = restored
+
+    return new_dataset
+
+
 def _fractions_to_episode_indices(
     total_episodes: int,
     splits: dict[str, float],
@@ -989,8 +1154,19 @@ def _copy_data_with_feature_changes(
     new_meta: LeRobotDatasetMetadata,
     add_features: dict[str, tuple] | None = None,
     remove_features: list[str] | None = None,
+    transform_features: dict[str, list[int]] | None = None,
+    copy_stats: bool = True,
 ) -> None:
-    """Copy data while adding or removing features."""
+    """Copy data while adding, removing or transforming (e.g. slicing) features.
+
+    Args:
+        transform_features: Mapping feature name -> kept indices. Each row's value
+            for that column is replaced by ``value[indices]`` (used by
+            :func:`slice_features`; order and duplicates follow *indices* as given).
+        copy_stats: If False, do not copy the source ``stats.json``. Used when
+            reshaping features, so stale shapes never reach the output; callers
+            must recompute stats afterwards.
+    """
     data_dir = dataset.root / DATA_DIR
     parquet_files = sorted(data_dir.glob("*/*.parquet"))
 
@@ -1011,6 +1187,13 @@ def _copy_data_with_feature_changes(
 
         if remove_features:
             df = df.drop(columns=remove_features, errors="ignore")
+
+        if transform_features:
+            for feature_name, keep_idx in transform_features.items():
+                if feature_name not in df.columns:
+                    continue
+                keep = np.asarray(keep_idx, dtype=np.int64)
+                df[feature_name] = [np.asarray(value)[keep] for value in df[feature_name].to_numpy()]
 
         if add_features:
             end_idx = frame_idx + len(df)
@@ -1039,7 +1222,7 @@ def _copy_data_with_feature_changes(
 
         _write_parquet(df, dst_path, new_meta)
 
-    _copy_episodes_metadata_and_stats(dataset, new_meta)
+    _copy_episodes_metadata_and_stats(dataset, new_meta, copy_stats=copy_stats)
 
 
 def _copy_videos(
@@ -1071,8 +1254,9 @@ def _copy_videos(
 def _copy_episodes_metadata_and_stats(
     src_dataset: LeRobotDataset,
     dst_meta: LeRobotDatasetMetadata,
+    copy_stats: bool = True,
 ) -> None:
-    """Copy episodes metadata and recalculate stats."""
+    """Copy episodes metadata and recalculate stats (unless *copy_stats* is False)."""
     if src_dataset.meta.tasks is not None:
         write_tasks(src_dataset.meta.tasks, dst_meta.root)
         dst_meta.tasks = src_dataset.meta.tasks.copy()
@@ -1098,6 +1282,9 @@ def _copy_episodes_metadata_and_stats(
                 dst_meta.info.features[key]["info"] = src_dataset.meta.info.features[key].get("info", {})
 
     write_info(dst_meta.info, dst_meta.root)
+
+    if not copy_stats:
+        return  # caller (e.g. slice_features) recomputes stats with the new shapes
 
     if set(dst_meta.features.keys()) != set(src_dataset.meta.features.keys()):
         logging.info("Recalculating dataset statistics...")
